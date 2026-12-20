@@ -8,20 +8,47 @@ import { downloadBlob, baseName, parseRanges, friendlyError, renderPageToCanvas 
 import { FONTS, cssFont, measureLines, metrics, getFont, canEncode, textToPng, embedImage, toRgb, toPdf, rotateOffset, pdfRotation } from '../lib/draw.js';
 import { toast } from '../lib/toast.js';
 
-/** Centre points (screen coords) for each copy of the watermark on a page. */
-function placements(vw, vh, w, h, angle, layout) {
+/** Deterministic pseudo-random in [0,1) so the preview matches the saved PDF exactly. */
+function rand(i, j, k) {
+  const x = Math.sin(i * 127.1 + j * 311.7 + k * 74.7) * 43758.5453;
+  return x - Math.floor(x);
+}
+
+/**
+ * Centre points (screen coords) for each copy of the watermark on a page.
+ * "tiled": copies cover the whole page on a lattice aligned with the text's
+ * angle. Each copy sits in its own cell with a clear margin, so copies never
+ * overlap; rows are offset by an irrational step and every copy is nudged
+ * inside its margin, so nothing lines up in neat rows or columns.
+ */
+function placements(vw, vh, w, h, angle, layout, spacing = 1) {
   if (layout === 'center') return [{ x: vw / 2, y: vh / 2 }];
   const t = (angle * Math.PI) / 180;
-  const bw = Math.abs(w * Math.cos(t)) + Math.abs(h * Math.sin(t));
   const bh = Math.abs(w * Math.sin(t)) + Math.abs(h * Math.cos(t));
   if (layout === 'top') return [{ x: vw / 2, y: Math.max(bh / 2 + 18, 30) }];
   if (layout === 'bottom') return [{ x: vw / 2, y: vh - Math.max(bh / 2 + 18, 30) }];
-  const sx = bw + Math.max(30, h);
-  const sy = Math.max(h * 3, bh * 0.6);
+
+  const gapX = Math.max(w * 0.3, h * 1.2) * spacing; // clear space between copies along the text
+  const gapY = h * 1.8 * spacing;                     // clear space between rows
+  const stepX = w + gapX, stepY = h + gapY;
+  // Unit vectors of the text direction (u) and its perpendicular (v), screen y-down.
+  const ux = Math.cos(t), uy = -Math.sin(t), vx = Math.sin(t), vy = Math.cos(t);
+  const cx = vw / 2, cy = vh / 2;
+  const reach = Math.hypot(vw, vh) / 2 + Math.max(w, h);
+  const pad = Math.hypot(w, h) / 2;
   const pts = [];
-  let row = 0;
-  for (let y = sy / 2; y < vh + sy / 2; y += sy, row++) {
-    for (let x = (row % 2 ? sx / 2 : 0) + sx / 4; x < vw + sx / 2; x += sx) pts.push({ x, y });
+  const rows = Math.ceil(reach / stepY) + 1;
+  for (let r = -rows; r <= rows; r++) {
+    const shift = ((r * 0.6180339887) % 1 + 1) % 1 * stepX; // golden-ratio stagger per row
+    const cols = Math.ceil(reach / stepX) + 2;
+    for (let c = -cols; c <= cols; c++) {
+      // Nudge within 40% of the clear margin: keeps copies apart but breaks alignment.
+      const a = c * stepX + shift + (rand(r, c, 1) - 0.5) * gapX * 0.8;
+      const b = r * stepY + (rand(r, c, 2) - 0.5) * gapY * 0.8;
+      const x = cx + a * ux + b * vx;
+      const y = cy + a * uy + b * vy;
+      if (x > -pad && x < vw + pad && y > -pad && y < vh + pad) pts.push({ x, y });
+    }
   }
   return pts;
 }
@@ -32,11 +59,12 @@ export default function WatermarkTool() {
   const [text, setText] = useState('CONFIDENTIAL');
   const [family, setFamily] = useState('sans');
   const [bold, setBold] = useState(true);
-  const [size, setSize] = useState(54);
+  const [size, setSize] = useState(36);
   const [color, setColor] = useState('#dc2626');
   const [opacity, setOpacity] = useState(0.25);
   const [angle, setAngle] = useState(45);
-  const [layout, setLayout] = useState('center');
+  const [layout, setLayout] = useState('tiled');
+  const [spacing, setSpacing] = useState(1);
   const [scope, setScope] = useState('all');
   const [range, setRange] = useState('');
   const [image, setImage] = useState(null); // { url, iw, ih, el }
@@ -87,7 +115,7 @@ export default function WatermarkTool() {
     c.clearRect(0, 0, base.width, base.height);
     if (!box) return;
     c.globalAlpha = opacity;
-    for (const p of placements(base.width, base.height, box.w, box.h, angle, layout)) {
+    for (const p of placements(base.width, base.height, box.w, box.h, angle, layout, spacing)) {
       c.save();
       c.translate(p.x, p.y);
       c.rotate((-angle * Math.PI) / 180);
@@ -100,7 +128,7 @@ export default function WatermarkTool() {
       }
       c.restore();
     }
-  }, [vp, box, opacity, angle, layout, kind, family, bold, size, color, text, image]);
+  }, [vp, box, opacity, angle, layout, spacing, kind, family, bold, size, color, text, image]);
 
   if (!pdf) return <DropZone onFiles={([f]) => load(f)} title={loading ? 'Opening…' : 'Drop a PDF to watermark'} />;
 
@@ -146,7 +174,7 @@ export default function WatermarkTool() {
         if (kind === 'text') { w = measureLines([text], family, bold, size); h = size; }
         else { w = (vw * imgPct) / 100; h = (w * image.ih) / image.iw; }
         const rotate = pdfRotation(viewport, angle);
-        for (const p of placements(vw, vh, w, h, angle, layout)) {
+        for (const p of placements(vw, vh, w, h, angle, layout, spacing)) {
           if (kind === 'text' && vector) {
             const o = rotateOffset(-w / 2, size * 0.35, angle);
             const a = toPdf(viewport, p.x + o.dx, p.y + o.dy);
@@ -214,6 +242,11 @@ export default function WatermarkTool() {
               ))}
             </div>
           </div>
+          {layout === 'tiled' && (
+            <label className="field"><span>Spacing · {spacing < 0.8 ? 'Dense' : spacing > 1.6 ? 'Sparse' : 'Normal'}</span>
+              <input type="range" min="0.4" max="2.5" step="0.1" value={spacing} onChange={(e) => setSpacing(+e.target.value)} />
+            </label>
+          )}
           <div className="field"><span>Pages</span>
             <div className="segmented small">
               <button className={scope === 'all' ? 'on' : ''} onClick={() => setScope('all')}>All pages</button>
